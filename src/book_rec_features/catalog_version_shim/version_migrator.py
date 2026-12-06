@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import sqlite3
 import time
 from typing import Any, Sequence
 
@@ -224,67 +225,84 @@ class WalCatalogStore:
         now_ts: float | None = None,
     ) -> ActiveViewState:
         """Switch the active feature view using  optimistic revision locking."""
-        now = float(now_ts) if now_ts is not None else time.time()
         with self.db.transaction() as conn:
-            view_row = conn.execute(
-                "SELECT spec_json, schema_version, schema_digest FROM feature_view_versions WHERE view_id = ?;",
-                (view_id,),
-            ).fetchone()
-            if view_row is None:
-                raise KeyError(f"Feature view not registered: {view_id}")
+            return self.commit_active_view_txn(
+                conn,
+                view_id=view_id,
+                expected_revision=expected_revision,
+                encoder_digest=encoder_digest,
+                now_ts=now_ts,
+            )
 
-            spec_data = json.loads(view_row["spec_json"])
-            feature_names = tuple(str(x) for x in spec_data.get("feature_names", ()))
-            ptr = conn.execute(
-                "SELECT revision_no, encoder_digest FROM active_view_pointer WHERE singleton_id = 1;"
-            ).fetchone()
+    def commit_active_view_txn(
+        self,
+        conn: sqlite3.Connection,
+        view_id: str,
+        expected_revision: int,
+        encoder_digest: str = "",
+        now_ts: float | None = None,
+    ) -> ActiveViewState:
+        """Commit the active view pointer inside an external atomic transaction."""
+        now = float(now_ts) if now_ts is not None else time.time()
+        view_row = conn.execute(
+            "SELECT spec_json, schema_version, schema_digest FROM feature_view_versions WHERE view_id = ?;",
+            (view_id,),
+        ).fetchone()
+        if view_row is None:
+            raise KeyError(f"Feature view not registered: {view_id}")
 
-            if ptr is None:
-                if expected_revision != 0:
-                    raise StaleRevisionError("active_view_pointer", expected_revision, 0)
-                new_rev = 1
-                conn.execute(
-                    """
-                    INSERT INTO active_view_pointer (
-                        singleton_id, active_view_id, schema_version, revision_no,
-                        schema_digest, encoder_digest, committed_at_ts
-                    ) VALUES (1, ?, ?, ?, ?, ?, ?);
-                    """,
-                    (
-                        view_id,
-                        int(view_row["schema_version"]),
-                        new_rev,
-                        str(view_row["schema_digest"]),
-                        encoder_digest,
-                        now,
-                    ),
-                )
-            else:
-                current_rev = int(ptr["revision_no"])
-                if expected_revision != current_rev:
-                    raise StaleRevisionError("active_view_pointer", expected_revision, current_rev)
-                new_rev = current_rev + 1
-                effective_enc = encoder_digest if encoder_digest else str(ptr["encoder_digest"])
-                cursor = conn.execute(
-                    """
-                    UPDATE active_view_pointer
-                    SET active_view_id = ?, schema_version = ?, revision_no = ?,
-                        schema_digest = ?, encoder_digest = ?, committed_at_ts = ?
-                    WHERE singleton_id = 1 AND revision_no = ?;
-                    """,
-                    (
-                        view_id,
-                        int(view_row["schema_version"]),
-                        new_rev,
-                        str(view_row["schema_digest"]),
-                        effective_enc,
-                        now,
-                        expected_revision,
-                    ),
-                )
-                if cursor.rowcount != 1:
-                    raise StaleRevisionError("active_view_pointer", expected_revision, current_rev)
-                encoder_digest = effective_enc
+        spec_data = json.loads(view_row["spec_json"])
+        feature_names = tuple(str(x) for x in spec_data.get("feature_names", ()))
+        ptr = conn.execute(
+            "SELECT revision_no, encoder_digest FROM active_view_pointer WHERE singleton_id = 1;"
+        ).fetchone()
+
+        if ptr is None:
+            if expected_revision != 0:
+                raise StaleRevisionError("active_view_pointer", expected_revision, 0)
+            new_rev = 1
+            conn.execute(
+                """
+                INSERT INTO active_view_pointer (
+                    singleton_id, active_view_id, schema_version, revision_no,
+                    schema_digest, encoder_digest, committed_at_ts
+                ) VALUES (1, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    view_id,
+                    int(view_row["schema_version"]),
+                    new_rev,
+                    str(view_row["schema_digest"]),
+                    encoder_digest,
+                    now,
+                ),
+            )
+        else:
+            current_rev = int(ptr["revision_no"])
+            if expected_revision != current_rev:
+                raise StaleRevisionError("active_view_pointer", expected_revision, current_rev)
+            new_rev = current_rev + 1
+            effective_enc = encoder_digest if encoder_digest else str(ptr["encoder_digest"])
+            cursor = conn.execute(
+                """
+                UPDATE active_view_pointer
+                SET active_view_id = ?, schema_version = ?, revision_no = ?,
+                    schema_digest = ?, encoder_digest = ?, committed_at_ts = ?
+                WHERE singleton_id = 1 AND revision_no = ?;
+                """,
+                (
+                    view_id,
+                    int(view_row["schema_version"]),
+                    new_rev,
+                    str(view_row["schema_digest"]),
+                    effective_enc,
+                    now,
+                    expected_revision,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise StaleRevisionError("active_view_pointer", expected_revision, current_rev)
+            encoder_digest = effective_enc
 
         return ActiveViewState(
             active_view_id=view_id,

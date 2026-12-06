@@ -9,6 +9,7 @@ from book_rec_features.genre_oof_encoder.contracts import (
     TrainingInteraction,
     WelfordStat,
 )
+from book_rec_features.genre_oof_encoder.encoder_state_store import ViewEncoderStateStore
 from book_rec_features.genre_oof_encoder.service import GenreOofEncoderService
 
 __all__ = [
@@ -17,5 +18,6 @@ __all__ = [
     "OofEncoderConfig",
     "OofFitSummary",
     "TrainingInteraction",
+    "ViewEncoderStateStore",
     "WelfordStat",
 ]

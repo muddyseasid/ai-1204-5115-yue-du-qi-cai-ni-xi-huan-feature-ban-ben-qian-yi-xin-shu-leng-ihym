@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from typing import Any, Mapping, Sequence
 
 from book_rec_features.catalog_version_shim.contracts import ActiveViewState
@@ -71,6 +72,21 @@ class FeatureDigestCacheService:
         """Evict cached feature packages not aligned to the active view and encoder digest."""
         effective_enc = encoder_digest or active_view.encoder_digest
         return self._engine.evict_for_active_state(
+            active_view_id=active_view.active_view_id,
+            active_schema_digest=active_view.schema_digest,
+            active_encoder_digest=effective_enc,
+        )
+
+    def synchronize_with_view_txn(
+        self,
+        conn: sqlite3.Connection,
+        active_view: ActiveViewState,
+        encoder_digest: str = "",
+    ) -> EvictionReport:
+        """Evict stale cached packages inside an external atomic batch transaction."""
+        effective_enc = encoder_digest or active_view.encoder_digest
+        return self._engine.evict_for_active_state_txn(
+            conn,
             active_view_id=active_view.active_view_id,
             active_schema_digest=active_view.schema_digest,
             active_encoder_digest=effective_enc,

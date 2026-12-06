@@ -40,6 +40,8 @@
 ## 4. 核心不变式与一致性约束
 
 - 跨模块版本传播：`catalog_version_shim` 提交新视图版本至 SQLite WAL 后，`genre_oof_encoder` 产出新 `encoder_digest`，`feature_digest_cache` 立即淘汰全部旧版本缓存，`cold_title_fallback` 切换至新视图先验维度，`reading_feat_ledger` 落盘完整一致的血缘记录。
+- 编码数据视图级复用：OOF 编码表与温度校准状态按 `view_id` 持久化至 SQLite WAL；重启后无新样本时按活跃视图恢复，相同输入打分逐位稳定；新样本带入时编码数据、视图指针与缓存淘汰在同一事务内提交，失败回滚保留上一版。
+- 冷启先验层级约束：作者曝光未达 `min_author_exposures` 下限不得套作者先验，一律落题材先验；评估入口与打包入口共用同一视图编码数据，复读同一打分。
 - 批不变性不变量：混长拼批与单条推理的数值最大绝对误差 `< 1e-9`。
 - 守恒与有限性不变量：`total_packages == cache_hits + cache_recomputed == warm_served + cold_fallback + ood_rejected`，且所有输出向量无 `NaN`/`Inf`、维度与生效视图完全对齐。
 

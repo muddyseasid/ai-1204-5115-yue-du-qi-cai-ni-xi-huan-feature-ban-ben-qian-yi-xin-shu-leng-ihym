@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import Sequence
+from typing import Any, Sequence
 
 from book_rec_features.cold_title_fallback.contracts import (
     CalibrationPair,
@@ -202,6 +202,40 @@ class ColdTitlePriorEngine:
         self._author_counts = dict(author_counts)
         self._global_prior = min(0.95, max(0.01, float(global_prior)))
 
+    def export_calibration(self) -> dict[str, Any]:
+        """Export exact calibration state (unrounded) for per-view WAL persistence."""
+        summary = self._calibration_summary
+        return {
+            "temperature": self._temperature,
+            "summary": None
+            if summary is None
+            else {
+                "optimal_temperature": summary.optimal_temperature,
+                "raw_ece": summary.raw_ece,
+                "calibrated_ece": summary.calibrated_ece,
+                "raw_nll": summary.raw_nll,
+                "calibrated_nll": summary.calibrated_nll,
+                "pair_count": summary.pair_count,
+            },
+        }
+
+    def restore_calibration(self, state: dict[str, Any]) -> CalibrationSummary | None:
+        """Restore a persisted calibration state so scores stay stable after restart."""
+        self._temperature = float(state["temperature"])
+        raw_summary = state.get("summary")
+        if raw_summary is None:
+            self._calibration_summary = None
+            return None
+        self._calibration_summary = CalibrationSummary(
+            optimal_temperature=float(raw_summary["optimal_temperature"]),
+            raw_ece=float(raw_summary["raw_ece"]),
+            calibrated_ece=float(raw_summary["calibrated_ece"]),
+            raw_nll=float(raw_summary["raw_nll"]),
+            calibrated_nll=float(raw_summary["calibrated_nll"]),
+            pair_count=int(raw_summary["pair_count"]),
+        )
+        return self._calibration_summary
+
     def evaluate(
         self,
         candidate: ColdTitleCandidate,
@@ -240,7 +274,9 @@ class ColdTitlePriorEngine:
             exp_w = float(candidate.exposure_count)
             prior_score = (obs * exp_w + eb_k * author_prior) / (exp_w + eb_k)
             final_prob = calibrated_prob
-        elif a_cnt >= self.config.min_author_exposures or (a_cnt > 0 and candidate.author_id in self._author_counts):
+        elif a_cnt >= self.config.min_author_exposures:
+            # authors below the exposure floor must NOT use the author prior;
+            # they fall through to the genre prior tier instead.
             tier = FallbackTier.TIER1_AUTHOR_GENRE_PRIOR
             prior_score = author_prior
             final_prob = 0.55 * calibrated_prob + 0.45 * prior_score

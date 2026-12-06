@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 import json
+import sqlite3
 import time
 from typing import Any, Mapping, Sequence
 
@@ -202,28 +203,43 @@ class FeatureDigestCacheEngine:
     ) -> EvictionReport:
         """Purge all cached entries whose view or encoder digest disagrees with active state."""
         with self.db.transaction() as conn:
-            stale = conn.execute(
+            return self.evict_for_active_state_txn(
+                conn,
+                active_view_id=active_view_id,
+                active_schema_digest=active_schema_digest,
+                active_encoder_digest=active_encoder_digest,
+            )
+
+    def evict_for_active_state_txn(
+        self,
+        conn: sqlite3.Connection,
+        active_view_id: str,
+        active_schema_digest: str,
+        active_encoder_digest: str,
+    ) -> EvictionReport:
+        """Purge stale cached entries inside an external atomic batch transaction."""
+        stale = conn.execute(
+            """
+            SELECT cache_key FROM feature_digest_entries
+            WHERE view_id != ? OR schema_digest != ?
+               OR (? != '' AND encoder_digest != ?);
+            """,
+            (active_view_id, active_schema_digest, active_encoder_digest, active_encoder_digest),
+        ).fetchall()
+        stale_keys = [str(row["cache_key"]) for row in stale]
+        for key in stale_keys:
+            self._memory.pop(key, None)
+        if stale_keys:
+            conn.execute(
                 """
-                SELECT cache_key FROM feature_digest_entries
+                DELETE FROM feature_digest_entries
                 WHERE view_id != ? OR schema_digest != ?
                    OR (? != '' AND encoder_digest != ?);
                 """,
                 (active_view_id, active_schema_digest, active_encoder_digest, active_encoder_digest),
-            ).fetchall()
-            stale_keys = [str(row["cache_key"]) for row in stale]
-            for key in stale_keys:
-                self._memory.pop(key, None)
-            if stale_keys:
-                conn.execute(
-                    """
-                    DELETE FROM feature_digest_entries
-                    WHERE view_id != ? OR schema_digest != ?
-                       OR (? != '' AND encoder_digest != ?);
-                    """,
-                    (active_view_id, active_schema_digest, active_encoder_digest, active_encoder_digest),
-                )
-            rem = conn.execute("SELECT COUNT(*) AS cnt FROM feature_digest_entries;").fetchone()
-            remaining = int(rem["cnt"]) if rem is not None else 0
+            )
+        rem = conn.execute("SELECT COUNT(*) AS cnt FROM feature_digest_entries;").fetchone()
+        remaining = int(rem["cnt"]) if rem is not None else 0
 
         return EvictionReport(
             evicted_count=len(stale_keys),

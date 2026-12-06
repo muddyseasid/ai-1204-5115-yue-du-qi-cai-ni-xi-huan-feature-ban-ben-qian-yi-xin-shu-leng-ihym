@@ -87,3 +87,10 @@ $$E = \ln\left(1 + 4 r_{\text{dur}}^2\right) + \ln\left(1 + 4 r_{\text{speed}}^2
 2. **冷启处置守恒**：`total_packages == warm_served + cold_fallback + ood_rejected`。
 3. **维度与有限性不变量**：所有特征包向量长度等于当前生效视图特征列数，且不存在 `NaN`/`Inf`。
 4. **原子导出不变量**：JSON 审计报告通过同目录临时文件 + `fsync` + `os.replace` 写入，不遗留半写文件或 `.tmp` 残片。
+5. **编码数据视图级复用**：拟合完成的 OOF 编码表、Welford 统计量与温度校准状态按 `view_id` 落盘 `view_encoder_states` / `view_calibration_states`（浮点精确序列化）。重启后无新样本时按活跃视图恢复，相同输入打分逐位稳定；编码器配置（折数、平滑权重等）与快照不一致时拒绝恢复，防止新旧配置混杂偏移打分。
+6. **同批提交与失败保留**：新样本带入时，编码数据落盘、`active_view_pointer` 的 `encoder_digest` 提交与旧缓存淘汰在同一 WAL 事务内完成；任一环节失败整体回滚，编码数据、视图指针、缓存与内存状态均保留上一版。
+
+## 6. 冷启先验层级约束
+
+- 作者先验（`TIER1_AUTHOR_GENRE_PRIOR`）仅当作者历史曝光数 `>= min_author_exposures` 时启用；未达下限的作者一律落题材先验（`TIER2_GENRE_PRIOR`），防止低曝光作者先验带偏新作打分。
+- 评估入口（`POST /api/fallback/evaluate`）与打包入口共用同一「视图编码数据 + 校准状态」服务态，同一候选在两条入口产出相同的冷启层级与打分。

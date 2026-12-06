@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from book_rec_features.cold_title_fallback.calibration_store import ViewCalibrationStore
 from book_rec_features.cold_title_fallback.contracts import (
     CalibrationPair,
     CalibrationSummary,
@@ -20,4 +21,5 @@ __all__ = [
     "ColdTitleFallbackService",
     "FallbackDecision",
     "FallbackTier",
+    "ViewCalibrationStore",
 ]

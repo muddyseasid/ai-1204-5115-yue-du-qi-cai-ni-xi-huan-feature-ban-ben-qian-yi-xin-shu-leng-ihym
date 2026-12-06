@@ -265,6 +265,61 @@ class TestEndToEndPipeline(unittest.TestCase):
         self.assertEqual(boot["active_view"]["active_view_id"], "fv_reader_rank_v3")
         self.assertEqual(boot["active_view"]["revision_no"], 2)
 
+    def test_http_evaluate_entry_replays_pack_scores_after_restart(self) -> None:
+        """HTTP /api/fallback/evaluate reads view encoding data and replays pack scores."""
+        db_path = self.tmp_dir / "http_replay.db"
+
+        def _serve() -> tuple[object, int]:
+            server = create_server(host="127.0.0.1", port=0, db_path=db_path, catalog_path=DEFAULT_CATALOG_PATH)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            return server, server.server_address[1]
+
+        def _post(port: int, path: str, payload: dict) -> dict:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}{path}",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+
+        # first process: pack features with training samples
+        server1, port1 = _serve()
+        try:
+            packed = _post(port1, "/api/features/pack", {**self.normal_data, "batch_id": "replay_b1"})
+        finally:
+            server1.shutdown()
+            server1.server_close()
+        pack_map = {p["book_id"]: p for p in packed["packages"]}
+
+        # restarted process over the same WAL db: evaluate the same candidates
+        server2, port2 = _serve()
+        try:
+            eval_body = {
+                "candidates": [
+                    {**cand, "reader_has_history": True} for cand in self.normal_data["candidates"]
+                ]
+            }
+            out = _post(port2, "/api/fallback/evaluate", eval_body)
+        finally:
+            server2.shutdown()
+            server2.server_close()
+
+        self.assertEqual(len(out["decisions"]), len(self.normal_data["candidates"]))
+        for dec in out["decisions"]:
+            pkg = pack_map[dec["book_id"]]
+            self.assertEqual(dec["fallback_tier"], pkg["fallback_tier"])
+            self.assertAlmostEqual(
+                dec["cold_prior_score"], pkg["feature_map"]["cold_prior_score"], places=8
+            )
+            self.assertAlmostEqual(
+                dec["calibrated_finish_prob"],
+                pkg["feature_map"]["calibrated_finish_prob"],
+                places=8,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

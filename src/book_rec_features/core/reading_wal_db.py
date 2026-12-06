@@ -143,6 +143,22 @@ class ReadingWalDB:
 
     CREATE INDEX IF NOT EXISTS idx_ledger_batch
         ON provenance_ledger (batch_id);
+
+    CREATE TABLE IF NOT EXISTS view_encoder_states (
+        view_id TEXT PRIMARY KEY,
+        schema_digest TEXT NOT NULL,
+        encoder_digest TEXT NOT NULL,
+        train_count INTEGER NOT NULL DEFAULT 0,
+        state_json TEXT NOT NULL,
+        updated_at_ts REAL NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS view_calibration_states (
+        view_id TEXT PRIMARY KEY,
+        temperature REAL NOT NULL,
+        state_json TEXT NOT NULL,
+        updated_at_ts REAL NOT NULL
+    );
     """
 
     def __init__(self, db_path: str | Path) -> None:
@@ -203,6 +219,8 @@ class ReadingWalDB:
             "active_view_pointer",
             "feature_digest_entries",
             "provenance_ledger",
+            "view_encoder_states",
+            "view_calibration_states",
         )
         counts: dict[str, int] = {}
         with self.readonly() as conn:

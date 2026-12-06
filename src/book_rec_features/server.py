@@ -178,8 +178,13 @@ class FeatureRequestHandler(BaseHTTPRequestHandler):
                 active = pipeline.catalog_svc.get_active_view()
                 if active is None:
                     raise RuntimeError("No active feature view configured")
+                # read encoding data bound to the active view so the evaluation
+                # entry reproduces the packaging entry's cold-start scores
+                active, _, _ = pipeline.ensure_serving_state(active)
                 if body.get("calibration_pairs"):
-                    pipeline.fallback_svc.calibrate(body["calibration_pairs"])
+                    pipeline.fallback_svc.calibrate(
+                        body["calibration_pairs"], view_id=active.active_view_id
+                    )
                 decisions = [
                     pipeline.fallback_svc.evaluate_candidate(
                         cand,

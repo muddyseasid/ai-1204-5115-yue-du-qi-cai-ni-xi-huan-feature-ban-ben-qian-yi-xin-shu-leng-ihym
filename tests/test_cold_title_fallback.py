@@ -159,6 +159,36 @@ class TestColdTitleFallback(unittest.TestCase):
         decision = self.svc.evaluate_candidate(cand, _active_view())
         self.assertEqual(decision.fallback_tier, FallbackTier.TIER2_GENRE_PRIOR)
 
+    def test_author_below_exposure_floor_falls_to_genre_prior(self) -> None:
+        """Authors under min_author_exposures must NOT use author prior; genre prior applies."""
+        self.svc.bind_priors(
+            genre_counts={"scifi": (14, 20)},
+            author_counts={"au_low": (2, 3), "au_star": (12, 15)},
+            global_prior=0.20,
+        )
+        base = dict(
+            reader_id="rd_floor",
+            genre="scifi",
+            subgenre="hard",
+            book_age_days=2,
+            exposure_count=3,
+            observed_ctr=0.0,
+            raw_logit=0.3,
+            recent_read_sec=900.0,
+            recent_pages=15,
+            reader_has_history=True,
+        )
+        low = self.svc.evaluate_candidate(
+            ColdTitleCandidate(book_id="bk_low", author_id="au_low", **base), _active_view()
+        )
+        self.assertEqual(low.fallback_tier, FallbackTier.TIER2_GENRE_PRIOR)
+
+        star = self.svc.evaluate_candidate(
+            ColdTitleCandidate(book_id="bk_star", author_id="au_star", **base), _active_view()
+        )
+        self.assertEqual(star.fallback_tier, FallbackTier.TIER1_AUTHOR_GENRE_PRIOR)
+        self.assertGreater(star.cold_prior_score, low.cold_prior_score)
+
     def test_cold_reader_unseen_genre_uses_tier3_view_aligned_prior(self) -> None:
         """Zero-history reader + unseen genre/author falls back to TIER3_GLOBAL_VIEW_PRIOR aligned to view."""
         cand = ColdTitleCandidate(

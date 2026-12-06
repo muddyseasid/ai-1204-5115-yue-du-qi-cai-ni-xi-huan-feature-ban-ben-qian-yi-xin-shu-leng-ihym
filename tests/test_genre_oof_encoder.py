@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import unittest
 
@@ -160,6 +161,38 @@ class TestGenreOofEncoder(unittest.TestCase):
         svc = GenreOofEncoderService()
         with self.assertRaises(RuntimeError):
             svc.encode_candidate("scifi", "hard", "au_1", 1.5, 30.0)
+
+    def test_export_restore_state_roundtrip_bit_identical_scores(self) -> None:
+        """Exported then restored engine reproduces bit-identical encodings and digest."""
+        svc = GenreOofEncoderService(OofEncoderConfig(n_folds=4))
+        _, summary = svc.fit_for_view(_make_interactions(), _sample_active_view())
+        state = svc._engine.export_state()
+
+        svc2 = GenreOofEncoderService(OofEncoderConfig(n_folds=4))
+        restored = svc2._engine.restore_state(json.loads(json.dumps(state)))
+        self.assertEqual(restored.encoder_digest, summary.encoder_digest)
+        self.assertEqual(restored.train_count, summary.train_count)
+
+        for genre, author in (("scifi", "au_1"), ("poetry", "au_unseen")):
+            r1 = svc.encode_candidate(genre, "sub_x", author, 0.123, 45.0)
+            r2 = svc2.encode_candidate(genre, "sub_x", author, 0.123, 45.0)
+            self.assertEqual(r1.to_dict(), r2.to_dict())
+
+    def test_restore_state_rejects_config_mismatch(self) -> None:
+        """A state fitted under another encoder config must not be restored."""
+        svc = GenreOofEncoderService(OofEncoderConfig(n_folds=4, smoothing_prior_weight=10.0))
+        svc.fit_for_view(_make_interactions(), _sample_active_view())
+        state = svc._engine.export_state()
+
+        svc_other = GenreOofEncoderService(OofEncoderConfig(n_folds=4, smoothing_prior_weight=25.0))
+        with self.assertRaises(ValueError):
+            svc_other._engine.restore_state(state)
+
+    def test_export_state_before_fit_raises(self) -> None:
+        """export_state before any fit raises RuntimeError."""
+        svc = GenreOofEncoderService()
+        with self.assertRaises(RuntimeError):
+            svc._engine.export_state()
 
 
 if __name__ == "__main__":

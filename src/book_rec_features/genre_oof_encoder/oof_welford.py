@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import math
-from typing import Sequence
+from typing import Any, Sequence
 
 from book_rec_features.core.reading_wal_db import canonical_digest, parse_utc_timestamp
 from book_rec_features.genre_oof_encoder.contracts import (
@@ -105,10 +105,29 @@ class GenreOofEncoderEngine:
         self._schema_digest: str = ""
         self._encoder_digest: str = ""
         self._fitted: bool = False
+        self._fit_meta: dict[str, Any] = {
+            "train_count": 0,
+            "excluded_future_count": 0,
+            "cutoff_ts": None,
+            "fold_counts": {},
+            "zero_variance_columns": [],
+        }
 
     @property
     def encoder_digest(self) -> str:
         return self._encoder_digest
+
+    @property
+    def fitted(self) -> bool:
+        return self._fitted
+
+    def is_fitted_for(self, view_id: str, schema_digest: str) -> bool:
+        """Return True when in-memory fit already matches the requested view contract."""
+        return (
+            self._fitted
+            and self._view_id == view_id
+            and self._schema_digest == schema_digest
+        )
 
     def fit_oof(
         self,
@@ -255,6 +274,14 @@ class GenreOofEncoderEngine:
             )
             if stat.zero_variance_flag
         )
+        fold_counts = {fid: len(rows) for fid, rows in fold_buckets.items()}
+        self._fit_meta = {
+            "train_count": total_cnt,
+            "excluded_future_count": excluded_future,
+            "cutoff_ts": cutoff_epoch,
+            "fold_counts": dict(fold_counts),
+            "zero_variance_columns": list(zero_var_cols),
+        }
         summary = OofFitSummary(
             view_id=view_id,
             schema_digest=schema_digest,
@@ -263,7 +290,7 @@ class GenreOofEncoderEngine:
             excluded_future_count=excluded_future,
             cutoff_ts=cutoff_epoch,
             global_prior=self._global_prior,
-            fold_counts={fid: len(rows) for fid, rows in fold_buckets.items()},
+            fold_counts=fold_counts,
             numeric_stats={
                 "chapter_velocity": self._vel_stat,
                 "session_minutes": self._min_stat,
@@ -318,3 +345,103 @@ class GenreOofEncoderEngine:
             "author": dict(self._author_counts),
             "subgenre": dict(self._sub_counts),
         }
+
+    @staticmethod
+    def _stat_to_state(stat: WelfordStat) -> dict[str, Any]:
+        """Serialize WelfordStat with exact floats (no rounding) for stable restore."""
+        return {
+            "count": stat.count,
+            "mean": stat.mean,
+            "m2": stat.m2,
+            "variance": stat.variance,
+            "stddev": stat.stddev,
+            "zero_variance_flag": stat.zero_variance_flag,
+        }
+
+    @staticmethod
+    def _stat_from_state(raw: dict[str, Any]) -> WelfordStat:
+        return WelfordStat(
+            count=int(raw["count"]),
+            mean=float(raw["mean"]),
+            m2=float(raw["m2"]),
+            variance=float(raw["variance"]),
+            stddev=float(raw["stddev"]),
+            zero_variance_flag=bool(raw["zero_variance_flag"]),
+        )
+
+    def export_state(self) -> dict[str, Any]:
+        """Export the exact fitted encoder state for per-view WAL persistence.
+
+        all floats are serialized unrounded so that a restored engine reproduces
+        bit-identical scores for identical inputs after a process restart.
+        """
+        if not self._fitted:
+            raise RuntimeError("GenreOofEncoderEngine must be fitted before export_state")
+        return {
+            "view_id": self._view_id,
+            "schema_digest": self._schema_digest,
+            "encoder_digest": self._encoder_digest,
+            "global_prior": self._global_prior,
+            "genre_counts": [[k, p, c] for k, (p, c) in sorted(self._genre_counts.items())],
+            "author_counts": [[k, p, c] for k, (p, c) in sorted(self._author_counts.items())],
+            "sub_counts": [[k, p, c] for k, (p, c) in sorted(self._sub_counts.items())],
+            "vel_stat": self._stat_to_state(self._vel_stat),
+            "min_stat": self._stat_to_state(self._min_stat),
+            "config": self.config.to_dict(),
+            "fit_meta": {
+                "train_count": int(self._fit_meta.get("train_count", 0)),
+                "excluded_future_count": int(self._fit_meta.get("excluded_future_count", 0)),
+                "cutoff_ts": self._fit_meta.get("cutoff_ts"),
+                "fold_counts": {str(k): int(v) for k, v in self._fit_meta.get("fold_counts", {}).items()},
+                "zero_variance_columns": list(self._fit_meta.get("zero_variance_columns", [])),
+            },
+        }
+
+    def restore_state(self, state: dict[str, Any]) -> OofFitSummary:
+        """Restore a previously exported encoder state and rebuild its fit summary.
+
+        refuses states fitted under a different encoder config: mixing restored
+        count tables with a new smoothing/fold config would silently shift scores.
+        """
+        stored_config = state.get("config") or {}
+        if stored_config != self.config.to_dict():
+            raise ValueError("Persisted encoder state config mismatch; refusing to restore")
+        self._genre_counts = {
+            str(k): (int(p), int(c)) for k, p, c in state.get("genre_counts", [])
+        }
+        self._author_counts = {
+            str(k): (int(p), int(c)) for k, p, c in state.get("author_counts", [])
+        }
+        self._sub_counts = {
+            str(k): (int(p), int(c)) for k, p, c in state.get("sub_counts", [])
+        }
+        self._global_prior = float(state["global_prior"])
+        self._vel_stat = self._stat_from_state(state["vel_stat"])
+        self._min_stat = self._stat_from_state(state["min_stat"])
+        self._view_id = str(state["view_id"])
+        self._schema_digest = str(state["schema_digest"])
+        self._encoder_digest = str(state["encoder_digest"])
+        meta = state.get("fit_meta") or {}
+        self._fit_meta = {
+            "train_count": int(meta.get("train_count", 0)),
+            "excluded_future_count": int(meta.get("excluded_future_count", 0)),
+            "cutoff_ts": meta.get("cutoff_ts"),
+            "fold_counts": {int(k): int(v) for k, v in (meta.get("fold_counts") or {}).items()},
+            "zero_variance_columns": [str(c) for c in (meta.get("zero_variance_columns") or [])],
+        }
+        self._fitted = True
+        return OofFitSummary(
+            view_id=self._view_id,
+            schema_digest=self._schema_digest,
+            encoder_digest=self._encoder_digest,
+            train_count=self._fit_meta["train_count"],
+            excluded_future_count=self._fit_meta["excluded_future_count"],
+            cutoff_ts=self._fit_meta["cutoff_ts"],
+            global_prior=self._global_prior,
+            fold_counts=dict(self._fit_meta["fold_counts"]),
+            numeric_stats={
+                "chapter_velocity": self._vel_stat,
+                "session_minutes": self._min_stat,
+            },
+            zero_variance_columns=tuple(self._fit_meta["zero_variance_columns"]),
+        )

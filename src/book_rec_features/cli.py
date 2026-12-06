@@ -10,7 +10,9 @@ import tempfile
 from typing import Any
 
 from book_rec_features.catalog_version_shim import CatalogVersionService
+from book_rec_features.catalog_version_shim.contracts import ActiveViewState
 from book_rec_features.cold_title_fallback import (
+    CalibrationSummary,
     ColdFallbackConfig,
     ColdTitleFallbackService,
 )
@@ -24,10 +26,12 @@ from book_rec_features.feature_digest_cache import (
     DigestCacheConfig,
     FeatureDigestCacheService,
 )
+from book_rec_features.feature_digest_cache.contracts import EvictionReport
 from book_rec_features.genre_oof_encoder import (
     GenreOofEncoderService,
     OofEncoderConfig,
 )
+from book_rec_features.genre_oof_encoder.contracts import OofFitSummary
 from book_rec_features.reader_slice_loader import (
     ReaderSliceService,
     ShelfStatus,
@@ -78,8 +82,12 @@ class ReaderFeaturePipeline:
         self.policy_digest = canonical_digest(self.policy)
         self.catalog_svc = CatalogVersionService(self.db)
         self.slice_svc = ReaderSliceService(SliceAssemblyConfig.from_policy(self.policy))
-        self.encoder_svc = GenreOofEncoderService(OofEncoderConfig.from_policy(self.policy))
-        self.fallback_svc = ColdTitleFallbackService(ColdFallbackConfig.from_policy(self.policy))
+        self.encoder_svc = GenreOofEncoderService(
+            OofEncoderConfig.from_policy(self.policy), db=self.db
+        )
+        self.fallback_svc = ColdTitleFallbackService(
+            ColdFallbackConfig.from_policy(self.policy), db=self.db
+        )
         self.fence_svc = StaleShardFenceService(StaleFenceConfig.from_policy(self.policy))
         self.cache_svc = FeatureDigestCacheService(
             self.db, DigestCacheConfig.from_policy(self.policy)
@@ -118,6 +126,89 @@ class ReaderFeaturePipeline:
             "cache_eviction": eviction.to_dict(),
         }
 
+    def _empty_calibration_summary(self) -> CalibrationSummary:
+        """Zero-pair calibration summary pinned to the current in-memory temperature."""
+        return CalibrationSummary(
+            optimal_temperature=self.fallback_svc.temperature,
+            raw_ece=0.0,
+            calibrated_ece=0.0,
+            raw_nll=0.0,
+            calibrated_nll=0.0,
+            pair_count=0,
+        )
+
+    def _bind_view_priors(self, fit_summary: OofFitSummary) -> None:
+        """Bind empirical-Bayes priors derived from the active view's encoding data."""
+        prior_counts = self.encoder_svc.export_prior_counts()
+        self.fallback_svc.bind_priors(
+            genre_counts=prior_counts["genre"],
+            author_counts=prior_counts["author"],
+            global_prior=fit_summary.global_prior,
+        )
+
+    def ensure_serving_state(
+        self,
+        active_view: ActiveViewState | None = None,
+    ) -> tuple[ActiveViewState, OofFitSummary, CalibrationSummary]:
+        """Ensure encoder and calibration state are ready for the active view.
+
+        reuse order per view: in-memory fit -> WAL-persisted snapshot -> empty
+        fit bootstrap, so identical inputs keep identical scores across restarts
+        whenever no new samples arrive.
+        """
+        active = active_view or self.catalog_svc.get_active_view()
+        if active is None:
+            active = self.catalog_svc.ensure_active_view(
+                str(self.policy.get("active_view_default", "fv_reader_rank_v2"))
+            )
+        if not self.encoder_svc.is_fitted_for(active):
+            restored = self.encoder_svc.restore_for_view(active)
+            if restored is None:
+                self.encoder_svc.fit_for_view([], active, cutoff_ts=None, persist=True)
+        fit_summary = self.encoder_svc.last_summary
+        if fit_summary is None:
+            raise RuntimeError("Encoder serving state unavailable for active view")
+        if not self.fallback_svc.is_calibrated_for(active.active_view_id):
+            self.fallback_svc.restore_calibration_for_view(active.active_view_id)
+        cal_summary = self.fallback_svc.calibration_summary or self._empty_calibration_summary()
+        self._bind_view_priors(fit_summary)
+        return active, fit_summary, cal_summary
+
+    def _commit_encoder_batch(
+        self,
+        active: ActiveViewState,
+        fit_summary: OofFitSummary,
+        persist_calibration: bool,
+    ) -> tuple[ActiveViewState, EvictionReport]:
+        """Atomically commit encoder snapshot, view pointer, and cache eviction.
+
+        one WAL transaction persists the fitted encoding data, aligns the active
+        view pointer to the new encoder digest, and drops stale cache entries;
+        any failure rolls the batch back so the previous version is retained.
+        """
+        try:
+            with self.db.transaction() as conn:
+                self.encoder_svc.persist_fit_state_txn(conn, active_view=active, summary=fit_summary)
+                if persist_calibration:
+                    self.fallback_svc.persist_calibration_txn(conn, active.active_view_id)
+                if active.encoder_digest != fit_summary.encoder_digest:
+                    new_active = self.catalog_svc.activate_view_txn(
+                        conn,
+                        view_id=active.active_view_id,
+                        expected_revision=active.revision_no,
+                        encoder_digest=fit_summary.encoder_digest,
+                    )
+                else:
+                    new_active = active
+                eviction = self.cache_svc.synchronize_with_view_txn(
+                    conn, new_active, encoder_digest=fit_summary.encoder_digest
+                )
+        except Exception:
+            # roll in-memory encoder back to the last persisted version as well
+            self.encoder_svc.restore_for_view(active)
+            raise
+        return new_active, eviction
+
     def pack_features(
         self,
         payload: dict[str, Any],
@@ -142,32 +233,50 @@ class ReaderFeaturePipeline:
                 expected_revision=active.revision_no,
             )
 
-        # M3: Causal leak-free OOF target encoding + Welford scaling bound to active view
-        _, fit_summary = self.encoder_svc.fit_for_view(
-            raw_interactions=payload.get("training_interactions", []),
-            active_view=active,
-            cutoff_ts=request_ts,
-        )
-        if active.encoder_digest != fit_summary.encoder_digest:
-            active = self.catalog_svc.activate_view(
-                view_id=active.active_view_id,
-                expected_revision=active.revision_no,
-                encoder_digest=fit_summary.encoder_digest,
+        # M3+M4+M6: encoder/calibration serving state and cache synchronization
+        new_samples = payload.get("training_interactions") or []
+        cal_pairs = payload.get("calibration_pairs") or []
+
+        if new_samples:
+            # new samples arrived: refit, then update packaging state and cache
+            # in the same atomic batch; on any failure the previous persisted
+            # version is retained.
+            try:
+                _, fit_summary = self.encoder_svc.fit_for_view(
+                    raw_interactions=new_samples,
+                    active_view=active,
+                    cutoff_ts=request_ts,
+                    persist=False,
+                )
+                if cal_pairs:
+                    cal_summary = self.fallback_svc.calibrate(
+                        cal_pairs, view_id=active.active_view_id, persist=False
+                    )
+                else:
+                    if not self.fallback_svc.is_calibrated_for(active.active_view_id):
+                        self.fallback_svc.restore_calibration_for_view(active.active_view_id)
+                    cal_summary = (
+                        self.fallback_svc.calibration_summary or self._empty_calibration_summary()
+                    )
+            except Exception:
+                # fit failed: roll memory back to the persisted previous version
+                self.encoder_svc.restore_for_view(active)
+                raise
+            self._bind_view_priors(fit_summary)
+            active, eviction_report = self._commit_encoder_batch(
+                active, fit_summary, persist_calibration=bool(cal_pairs)
             )
-
-        # M6: Synchronize digest cache with committed active view + encoder digest
-        eviction_report = self.cache_svc.synchronize_with_view(
-            active, encoder_digest=fit_summary.encoder_digest
-        )
-
-        # M4: Calibrate temperature and load historical priors
-        cal_summary = self.fallback_svc.calibrate(payload.get("calibration_pairs", []))
-        prior_counts = self.encoder_svc.export_prior_counts()
-        self.fallback_svc.bind_priors(
-            genre_counts=prior_counts["genre"],
-            author_counts=prior_counts["author"],
-            global_prior=fit_summary.global_prior,
-        )
+        else:
+            # no new samples: reuse encoding data bound to the active view
+            active, fit_summary, cal_summary = self.ensure_serving_state(active)
+            if active.encoder_digest != fit_summary.encoder_digest:
+                active, eviction_report = self._commit_encoder_batch(
+                    active, fit_summary, persist_calibration=False
+                )
+            else:
+                eviction_report = self.cache_svc.synchronize_with_view(
+                    active, encoder_digest=fit_summary.encoder_digest
+                )
 
         # M1: Assemble mixed-length padded reader slices with batch invariance
         shelves = self.slice_svc.parse_slices(payload.get("readers", []))

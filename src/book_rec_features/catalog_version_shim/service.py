@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from typing import Any, Sequence
 
 from book_rec_features.catalog_version_shim.contracts import (
@@ -58,6 +59,21 @@ class CatalogVersionService:
     ) -> ActiveViewState:
         """Commit active feature view pointer in SQLite WAL using optimistic lock."""
         return self._store.commit_active_view(
+            view_id=view_id,
+            expected_revision=expected_revision,
+            encoder_digest=encoder_digest,
+        )
+
+    def activate_view_txn(
+        self,
+        conn: sqlite3.Connection,
+        view_id: str,
+        expected_revision: int,
+        encoder_digest: str = "",
+    ) -> ActiveViewState:
+        """Commit the active view pointer inside an external atomic batch transaction."""
+        return self._store.commit_active_view_txn(
+            conn,
             view_id=view_id,
             expected_revision=expected_revision,
             encoder_digest=encoder_digest,
